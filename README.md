@@ -30,7 +30,17 @@ pip install -e .
 
 ## Configuration
 
-Set the following environment variables:
+### Option 1: GitHub CLI (Recommended)
+
+If you have [GitHub CLI](https://cli.github.com/) installed, just authenticate:
+
+```bash
+gh auth login
+```
+
+The tool will automatically use your gh credentials.
+
+### Option 2: Environment Variables
 
 ```bash
 export GITHUB_TOKEN="your_github_personal_access_token"

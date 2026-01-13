@@ -23,10 +23,54 @@ from urllib.parse import quote
 import requests
 
 
+def get_gh_token():
+    """Try to get GitHub token from gh CLI."""
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return None
+
+
+def get_gh_user():
+    """Try to get GitHub username from gh CLI."""
+    try:
+        result = subprocess.run(
+            ["gh", "api", "user", "--jq", ".login"],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return None
+
+
 def get_env_config():
-    """Get configuration from environment variables."""
+    """Get configuration from environment variables or gh CLI."""
     token = os.environ.get("GITHUB_TOKEN")
     user = os.environ.get("GITHUB_USER")
+
+    # Fallback to gh CLI if env vars not set
+    if not token:
+        token = get_gh_token()
+        if token:
+            print("Using token from gh CLI")
+
+    if not user:
+        user = get_gh_user()
+        if user:
+            print(f"Using username from gh CLI: {user}")
+
     return token, user
 
 
@@ -594,9 +638,10 @@ def main():
         description="Generate a GitHub-style contribution chart based on lines of code added per day.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Environment variables:
-  GITHUB_TOKEN    GitHub personal access token (required)
-  GITHUB_USER     GitHub username (can be overridden with --user)
+Authentication (in order of priority):
+  1. Environment variables: GITHUB_TOKEN and GITHUB_USER
+  2. GitHub CLI (gh): If env vars not set, uses 'gh auth token' and 'gh api user'
+     Run 'gh auth login' to authenticate if you have gh installed.
 
 Examples:
   git-byline
@@ -654,11 +699,15 @@ Examples:
     user = args.user or env_user
 
     if not token:
-        print("Error: GITHUB_TOKEN environment variable is required")
+        print("Error: No GitHub token found.")
+        print("  Either set GITHUB_TOKEN environment variable")
+        print("  Or run 'gh auth login' to authenticate via GitHub CLI")
         sys.exit(1)
 
     if not user:
-        print("Error: GITHUB_USER environment variable or --user argument is required")
+        print("Error: No GitHub username found.")
+        print("  Either set GITHUB_USER environment variable, use --user flag,")
+        print("  Or run 'gh auth login' to authenticate via GitHub CLI")
         sys.exit(1)
 
     # Parse arguments
