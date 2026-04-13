@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -126,7 +127,7 @@ def fetch_repos(token: str, user: str, include_repos: Optional[list] = None,
     return repos
 
 
-def clone_repo(repo: dict, token: str, clone_dir: Path) -> Optional[Path]:
+def clone_repo(repo: dict, token: str, clone_dir: Path) -> tuple[str, Optional[Path], Optional[str]]:
     """
     Clone a repository using bare and blob filter for speed.
 
@@ -136,7 +137,7 @@ def clone_repo(repo: dict, token: str, clone_dir: Path) -> Optional[Path]:
         clone_dir: Directory to clone into
 
     Returns:
-        Path to cloned repo or None if failed
+        Tuple of (repo_name, path to cloned repo or None, error message or None)
     """
     repo_name = repo["name"]
     clone_url = repo["clone_url"]
@@ -148,12 +149,10 @@ def clone_repo(repo: dict, token: str, clone_dir: Path) -> Optional[Path]:
     repo_path = clone_dir / repo_name
 
     try:
-        print(f"  Cloning {repo_name}...", end=" ", flush=True)
         result = subprocess.run(
             [
                 "git", "clone",
                 "--bare",
-                "--filter=blob:none",
                 auth_url,
                 str(repo_path)
             ],
@@ -163,17 +162,52 @@ def clone_repo(repo: dict, token: str, clone_dir: Path) -> Optional[Path]:
         )
 
         if result.returncode != 0:
-            print(f"FAILED: {result.stderr.strip()}")
-            return None
+            return (repo_name, None, result.stderr.strip())
 
-        print("OK")
-        return repo_path
+        return (repo_name, repo_path, None)
     except subprocess.TimeoutExpired:
-        print("TIMEOUT")
-        return None
+        return (repo_name, None, "TIMEOUT")
     except Exception as e:
-        print(f"ERROR: {e}")
-        return None
+        return (repo_name, None, str(e))
+
+
+def clone_repos_parallel(repos: list, token: str, clone_dir: Path, max_workers: int = 8) -> list[Path]:
+    """
+    Clone all repositories in parallel.
+
+    Args:
+        repos: List of repository dictionaries
+        token: GitHub token
+        clone_dir: Directory to clone into
+        max_workers: Maximum number of parallel clones
+
+    Returns:
+        List of paths to successfully cloned repos
+    """
+    cloned_paths = []
+    total = len(repos)
+
+    print(f"Cloning {total} repositories in parallel (max {max_workers} workers)...")
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(clone_repo, repo, token, clone_dir): repo
+            for repo in repos
+        }
+
+        completed = 0
+        for future in as_completed(futures):
+            completed += 1
+            repo_name, repo_path, error = future.result()
+
+            if repo_path:
+                print(f"  [{completed}/{total}] {repo_name}: OK")
+                cloned_paths.append(repo_path)
+            else:
+                print(f"  [{completed}/{total}] {repo_name}: FAILED - {error}")
+
+    print(f"Successfully cloned {len(cloned_paths)}/{total} repositories")
+    return cloned_paths
 
 
 def extract_loc_data(repo_path: Path, start_date: Optional[str] = None,
@@ -232,11 +266,48 @@ def extract_loc_data(repo_path: Path, start_date: Optional[str] = None,
                         except ValueError:
                             pass
 
-        return loc_data
+        return dict(loc_data)
     except subprocess.TimeoutExpired:
-        return loc_data
+        return {}
     except Exception:
-        return loc_data
+        return {}
+
+
+def extract_loc_parallel(repo_paths: list[Path], start_date: Optional[str] = None,
+                         end_date: Optional[str] = None, max_workers: int = 8) -> list[dict]:
+    """
+    Extract LOC data from multiple repos in parallel.
+
+    Args:
+        repo_paths: List of paths to bare git repositories
+        start_date: Optional start date filter
+        end_date: Optional end date filter
+        max_workers: Maximum parallel workers
+
+    Returns:
+        List of LOC data dictionaries
+    """
+    results = []
+    total = len(repo_paths)
+
+    print(f"Analyzing {total} repositories in parallel...")
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(extract_loc_data, path, start_date, end_date): path
+            for path in repo_paths
+        }
+
+        completed = 0
+        for future in as_completed(futures):
+            completed += 1
+            path = futures[future]
+            loc_data = future.result()
+            results.append(loc_data)
+            commits = sum(1 for _ in loc_data.values()) if loc_data else 0
+            print(f"  [{completed}/{total}] {path.name}: {len(loc_data)} days of activity")
+
+    return results
 
 
 def aggregate_loc_data(all_data: list) -> dict:
@@ -740,16 +811,15 @@ Examples:
     print(f"Cloning repositories to: {clone_dir}")
 
     try:
-        # Clone and extract data from each repo
-        all_loc_data = []
+        # Clone all repos in parallel first
+        cloned_paths = clone_repos_parallel(repos, token, clone_dir)
 
-        for i, repo in enumerate(repos, 1):
-            print(f"[{i}/{len(repos)}]", end=" ")
-            repo_path = clone_repo(repo, token, clone_dir)
+        if not cloned_paths:
+            print("No repositories were successfully cloned")
+            sys.exit(1)
 
-            if repo_path:
-                loc_data = extract_loc_data(repo_path, args.start_date, args.end_date)
-                all_loc_data.append(loc_data)
+        # Extract LOC data from all repos in parallel
+        all_loc_data = extract_loc_parallel(cloned_paths, args.start_date, args.end_date)
 
         # Aggregate data
         print("\nAggregating data...")
